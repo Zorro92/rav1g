@@ -620,6 +620,9 @@ pub(crate) struct Rav1dFrameData {
     /// rav1g: the number the sink gave the frame (`ParseSink::frame_begin`), and whether it has.
     pub sink_frame: usize,
     pub sink_begun: bool,
+    /// rav1g: the first error of the frame's parse and where it happened, for the sink
+    /// (`ParseSink::frame_failed`); written by the check that fails.
+    pub parse_failure: crate::parse::FailureCell,
     pub entropy_refs: EntropyReferences,
 
     pub b4_stride: ptrdiff_t,

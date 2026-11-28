@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use rav1g_parse::options::ParseOptions;
 use rav1g_parse::rav1d::include::dav1d::headers::Rav1dPixelLayout;
 use rav1g_parse::rav1d::parse::{ParseFrame, ParsePalette, ParseSettings, ParseSuperblock, ParseTile, Parser};
-use rav1g_parse::sink::{FrameMemory, ModeInfoPiece, Sink, SinkHost, SinkOptions, SinkTimer, TileMemory};
+use rav1g_parse::sink::{FrameFailure, FrameMemory, ModeInfoPiece, Sink, SinkHost, SinkOptions, SinkTimer, TileMemory};
 
 use crate::plain::{Arena, FrameSize, LrUnit, Palette, TileBounds};
 use crate::sys::{RESTORE_NONE, RESTORE_SGRPROJ, RESTORE_WIENER, av1_tile_data};
@@ -227,6 +227,24 @@ impl SinkHost for PlainHost {
     }
 
     fn tile_end(&self, _frame: usize, _tile: usize) {}
+
+    fn frame_failed(&self, _frame: usize, failure: &FrameFailure<'_>) {
+        // The reason, as the decoder's `PARSE FAILED` line starts (docs/integration.md, "When the parse
+        // of a frame fails").
+        let what = match (failure.shortage, failure.parse) {
+            (Some(shortage), _) => format!("sink_{} tile {}", shortage.shortage.name(), shortage.tile),
+            (None, Some(parse)) => match parse.place {
+                Some(place) => format!("{} tile {} 4x4 ({},{})", parse.error.name(), place.tile, place.x4, place.y4),
+                None => format!("{} (frame)", parse.error.name()),
+            },
+            (None, None) => "unknown".to_string(),
+        };
+        println!("PARSE FAILED {what}");
+    }
+
+    fn log(&self, line: &str) {
+        println!("RAV1D {line}");
+    }
 
     fn frame_end(&self, frame: usize, ok: bool) -> bool {
         // SAFETY: no tile of the frame is in parse any more, and the place is the frame's until this

@@ -79,6 +79,8 @@ pub(crate) enum Rav1dLogger {
     Stdout,
     #[default]
     Stderr,
+    /// rav1g: the text of each `write!` goes to a function (`parse.rs`: to the sink).
+    Sink(std::sync::Arc<dyn Fn(&str) + Send + Sync>),
 }
 
 /// Any type implementing [`Rav1dLog`] can be used with [`write!`].
@@ -111,6 +113,7 @@ impl Rav1dLog for Rav1dLogger {
             Self::Dav1d(dav1d) => dav1d.clone().write_fmt(args).unwrap(),
             Self::Stdout => stdout().write_fmt(args).unwrap(),
             Self::Stderr => stderr().write_fmt(args).unwrap(),
+            Self::Sink(sink) => sink(&fmt::format(args)),
         }
     }
 }
@@ -182,6 +185,7 @@ impl From<Option<Rav1dLogger>> for Dav1dLogger {
             Rav1dLogger::Dav1d(dav1d) => dav1d.callback,
             Rav1dLogger::Stdout => Some(marker::STDOUT),
             Rav1dLogger::Stderr => Some(marker::STDERR),
+            Rav1dLogger::Sink(_) => None,
         });
         Self { cookie, callback }
     }

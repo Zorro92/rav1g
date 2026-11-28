@@ -64,8 +64,8 @@ use std::sync::{Mutex, PoisonError, RwLock};
 use rav1d::include::dav1d::headers::Rav1dSequenceHeader;
 use rav1d::include::dav1d::headers::{Rav1dFrameHeader, Rav1dPixelLayout};
 use rav1d::parse::{
-    ParseBlock, ParseColorCodes, ParseFrame, ParsePalette, ParseShowExisting, ParseSink, ParseSkip, ParseSuperblock,
-    ParseTile, ParseTxb,
+    ParseBlock, ParseColorCodes, ParseFailure, ParseFrame, ParsePalette, ParseShowExisting, ParseSink, ParseSkip,
+    ParseSlot, ParseSuperblock, ParseTile, ParseTxb,
 };
 use rav1g_sys::{
     AV1_COMMON, AV1Decoder, MACROBLOCKD, MB_MODE_INFO, MI_LEFT_EDGE, MiGridEntry, TileInfo, av1_tile_data,
@@ -264,11 +264,66 @@ pub trait SinkHost: Send + Sync {
     /// than one frame in parse this is a call of a parser thread that holds the parser's lock: the host
     /// hands the frame on and returns.
     fn frame_end(&self, frame: usize, ok: bool) -> bool;
+
+    /// The frame fails (its parse ended with an error, or a tile ran out of what the host gives): why,
+    /// right before its `frame_end` with `ok` false, on the same thread. Called only for such a frame.
+    fn frame_failed(&self, _frame: usize, _failure: &FrameFailure<'_>) {}
+
+    /// A line of the parser's own log (`ParseSink::log`).
+    fn log(&self, _line: &str) {}
+}
+
+/// What a tile ran out of: the host gave no more ([`SinkHost::more_mode_info`],
+/// [`SinkHost::more_coefs`], [`SinkHost::more_transform_blocks`]). Its frame fails.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SinkShortage {
+    /// No piece of mode info records (none, or an empty one).
+    ModeInfo,
+    /// No more coefficient memory.
+    Coefs,
+    /// The piece of coefficient memory the host gave has no room for one transform block.
+    CoefsPiece,
+    /// No more transform block records.
+    TransformBlocks,
+}
+
+impl SinkShortage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ModeInfo => "mode_info",
+            Self::Coefs => "coefs",
+            Self::CoefsPiece => "coefs_piece",
+            Self::TransformBlocks => "transform_blocks",
+        }
+    }
+}
+
+/// The first tile (by index) of a frame that ran out, and the 4x4 luma position of the block it was at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TileShortage {
+    pub tile: usize,
+    pub shortage: SinkShortage,
+    pub x4: c_int,
+    pub y4: c_int,
+}
+
+/// Why a frame fails ([`SinkHost::frame_failed`]): the parser's first error, the sink's, and the frame.
+pub struct FrameFailure<'a> {
+    /// The first check of the parser that failed (`ParseSink::frame_failed`); none when the parse was
+    /// good and a tile ran out.
+    pub parse: Option<ParseFailure>,
+    /// A tile that ran out of what the host gives.
+    pub shortage: Option<TileShortage>,
+    /// The frame's header, and the reference slots as the parser had them when it began.
+    pub hdr: &'a Rav1dFrameHeader,
+    pub slots: &'a [ParseSlot; 8],
 }
 
 /// What the sink keeps of the frame in parse.
 struct FrameState {
     hdr: Rav1dFrameHeader,
+    /// The reference slots as the parser had them at the frame's begin, for a report of a failure.
+    slots: [ParseSlot; 8],
     mi_cols: c_int,
     mi_rows: c_int,
     mi_stride: c_int,
@@ -307,6 +362,8 @@ struct TileState {
     lossless: bool,
     /// The tile ran out of room: its frame fails.
     failed: bool,
+    /// What it ran out of, and where (set with `failed`).
+    shortage: Option<TileShortage>,
     /// The tile's last superblock row was parsed (`tile_end`), and the tile is through
     /// (`tile_finish`).
     ended: bool,
@@ -487,6 +544,9 @@ struct FramePlace {
     /// The block lists of the tiles. Written (the vector) by `frame_begin` and given back by `frame_end`
     /// under the write lock; the threads that look for lists to count ([`Sink::idle_work`]) read it.
     lists: RwLock<Vec<TileLists>>,
+    /// The parser's first error of the frame (`ParseSink::frame_failed`): written by that call and read
+    /// by the `frame_end` behind it, on the same thread.
+    parse_failure: UnsafeCell<Option<ParseFailure>>,
 }
 
 /// The sink.
@@ -529,6 +589,7 @@ impl<H: SinkHost> Sink<H> {
                 cm: UnsafeCell::new(zeroed_box()),
                 tiles: UnsafeCell::new(Vec::new()),
                 lists: RwLock::new(Vec::new()),
+                parse_failure: UnsafeCell::new(None),
             })
             .collect();
         Self { host, frames, begun: AtomicU64::new(0), options, queued_tiles: AtomicUsize::new(0) }
@@ -843,7 +904,11 @@ impl<H: SinkHost> Sink<H> {
                 Some(records) if records.count < records.max => records,
                 _ => match self.next_mode_info_piece(frame_number, tile, state) {
                     Some(records) => records,
-                    None => return,
+                    None => {
+                        state.shortage =
+                            Some(TileShortage { tile, shortage: SinkShortage::ModeInfo, x4: block.x4, y4: block.y4 });
+                        return;
+                    }
                 },
             };
             let mi = records.pool.add(records.count as usize);
@@ -898,6 +963,17 @@ impl<H: SinkHost> Sink<H> {
         }
     }
 
+    /// The tile ran out of room for a transform block: its frame fails.
+    #[cold]
+    #[inline(never)]
+    fn txb_shortage(&self, state: &mut TileState, txb: &ParseTxb, shortage: SinkShortage) {
+        state.failed = true;
+        // SAFETY: the frame of the tile, set at its begin, while its tiles are in parse.
+        let frame = unsafe { &*state.frame };
+        let (ss_x, ss_y) = if txb.plane != 0 { (frame.ss_x, frame.ss_y) } else { (0, 0) };
+        state.shortage = Some(TileShortage { tile: state.index, shortage, x4: txb.x4 << ss_x, y4: txb.y4 << ss_y });
+    }
+
     /// # Safety
     /// As [`Self::tile_of`].
     unsafe fn txb_call(&self, frame_number: usize, key: usize, txb: &ParseTxb) -> *mut i32 {
@@ -913,18 +989,24 @@ impl<H: SinkHost> Sink<H> {
             // The coefficients up to the last one, rounded up to four. They are not split: when they do
             // not fit what is left of the tile's piece, they go into the next one.
             let coef_count = (i32::from(txb.eob) + 4) >> 2;
-            if (*td).dq_buffer_ptr + (coef_count << 2) > (*td).dq_buffer_end
-                && (!self.host.more_coefs(frame_number, tile, td)
-                    || (*td).dq_buffer_ptr + (coef_count << 2) > (*td).dq_buffer_end)
-            {
-                state.failed = true;
-                return std::ptr::null_mut();
+            if (*td).dq_buffer_ptr + (coef_count << 2) > (*td).dq_buffer_end {
+                let shortage = if !self.host.more_coefs(frame_number, tile, td) {
+                    Some(SinkShortage::Coefs)
+                } else if (*td).dq_buffer_ptr + (coef_count << 2) > (*td).dq_buffer_end {
+                    Some(SinkShortage::CoefsPiece)
+                } else {
+                    None
+                };
+                if let Some(shortage) = shortage {
+                    self.txb_shortage(state, txb, shortage);
+                    return std::ptr::null_mut();
+                }
             }
             // The record's place: the tile's piece of records, or the next one.
             if state.txb_room <= 0 {
                 state.txb_room = self.host.more_transform_blocks(frame_number, tile, td);
                 if state.txb_room <= 0 {
-                    state.failed = true;
+                    self.txb_shortage(state, txb, SinkShortage::TransformBlocks);
                     return std::ptr::null_mut();
                 }
             }
@@ -1048,8 +1130,10 @@ impl<H: SinkHost> ParseSink for Sink<H> {
             cm.seq_params.mib_size_log2 = if header.seq_hdr.sb128 != 0 { 5 } else { 4 };
             cm.seq_params.mib_size = 1 << cm.seq_params.mib_size_log2;
             cm.allow_intrabc = c_int::from(header.frame_hdr.allow_intrabc);
+            *place.parse_failure.get() = None;
             *place.frame.get() = Some(FrameState {
                 hdr: header.frame_hdr.clone(),
+                slots: header.slots,
                 mi_cols: header.bw,
                 mi_rows: header.bh,
                 mi_stride: memory.mi_stride,
@@ -1069,6 +1153,7 @@ impl<H: SinkHost> ParseSink for Sink<H> {
                 if let Some(state) = state.get_mut() {
                     state.pieces.clear();
                     state.failed = false;
+                    state.shortage = None;
                 }
             }
             while states.len() < tiles {
@@ -1109,6 +1194,7 @@ impl<H: SinkHost> ParseSink for Sink<H> {
                 txb_room: 0,
                 lossless: false,
                 failed: false,
+                shortage: None,
                 ended: false,
                 finished: false,
                 col_end: 0,
@@ -1149,6 +1235,7 @@ impl<H: SinkHost> ParseSink for Sink<H> {
             lists.ready.store(0, Ordering::Relaxed);
             state.txb_room = memory.txb_room;
             state.failed = false;
+            state.shortage = None;
             state.ended = false;
             state.finished = false;
             state.col_end = tile.col_end;
@@ -1366,15 +1453,36 @@ impl<H: SinkHost> ParseSink for Sink<H> {
         // SAFETY: no tile of the frame is in parse any more, and the place is the frame's until it is
         // given back below.
         let failed = unsafe {
-            let failed =
-                (&mut *place.tiles.get()).iter_mut().any(|tile| tile.get_mut().as_ref().is_some_and(|t| t.failed));
-            *place.frame.get() = None;
+            let tiles = &mut *place.tiles.get();
+            let failed = tiles.iter_mut().any(|tile| tile.get_mut().as_ref().is_some_and(|t| t.failed));
+            let frame_state = (*place.frame.get()).take();
+            let parse = (*place.parse_failure.get()).take();
+            if !ok || failed {
+                // Why, for the host: only for a frame that fails, so a good frame pays nothing for it.
+                let shortage = tiles.iter_mut().find_map(|tile| tile.get_mut().as_ref().and_then(|t| t.shortage));
+                if let Some(frame_state) = &frame_state {
+                    self.host.frame_failed(
+                        frame,
+                        &FrameFailure { parse, shortage, hdr: &frame_state.hdr, slots: &frame_state.slots },
+                    );
+                }
+            }
             failed
         };
         // Both are called, whatever the tiles say: the host has to take the frame back.
         let stands = self.host.frame_end(frame, ok && !failed);
         place.taken.store(false, Ordering::Release);
         stands && !failed
+    }
+
+    fn frame_failed(&self, frame: usize, failure: &ParseFailure) {
+        // SAFETY: the frame's place, between its begin and its end; `frame_end` reads it behind this call
+        // on this thread.
+        unsafe { *self.frames[frame].parse_failure.get() = Some(*failure) };
+    }
+
+    fn log(&self, line: &str) {
+        self.host.log(line);
     }
 
     fn sequence(&self, seq_hdr: &Rav1dSequenceHeader, color: ParseColorCodes, new: bool) -> Result<(), ()> {

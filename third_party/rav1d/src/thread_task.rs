@@ -28,6 +28,7 @@ use crate::internal::{
     TaskType,
 };
 use crate::iter::wrapping_iter;
+use crate::parse::ParseError;
 use crate::refmvs::RefMvsFrame;
 use crate::relaxed_atomic::RelaxedAtomic;
 
@@ -639,6 +640,10 @@ fn check_tile(
                     task_thread.stats.blocked_by_refs();
                     return 1;
                 }
+                if p3 == FRAME_ERROR {
+                    // rav1g: the reason, for the sink.
+                    f.parse_failure.record(ParseError::Reference(n as u8), None);
+                }
                 task_thread
                     .error
                     .fetch_or((p3 == FRAME_ERROR) as c_int, Ordering::SeqCst);
@@ -796,6 +801,12 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                             1 as c_int as c_uint
                         }) as c_int;
                         if p1 != 0 {
+                            if p1 == TILE_ERROR {
+                                // rav1g: the reason, for the sink.
+                                if let Some(f) = fc.data.try_read() {
+                                    f.parse_failure.record(ParseError::Cdf, None);
+                                }
+                            }
                             fc.task_thread
                                 .error
                                 .fetch_or((p1 == TILE_ERROR) as c_int, Ordering::SeqCst);
@@ -974,6 +985,15 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                             1 as c_int as c_uint
                         }) as c_int;
                         if res.is_err() || p1_3 == TILE_ERROR {
+                            // rav1g: the reason, for the sink.
+                            fc.data.try_read().unwrap().parse_failure.record(
+                                if res.is_err() {
+                                    ParseError::Memory
+                                } else {
+                                    ParseError::Cdf
+                                },
+                                None,
+                            );
                             assert!(task_thread_lock.is_none(), "thread lock should not be held");
                             task_thread_lock = Some(ttd.lock.lock());
                             abort_frame(c, fc, res.and_then(|_| Err(Rav1dError::InvalidArgument)));
@@ -1021,6 +1041,8 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                                 let f = fc.data.try_read().unwrap();
                                 let res_1 = rav1d_task_create_tile_sbrow(fc, &f, p_0, 0);
                                 if res_1.is_err() {
+                                    // rav1g: the reason, for the sink.
+                                    f.parse_failure.record(ParseError::Memory, None);
                                     assert!(
                                         task_thread_lock.is_none(),
                                         "thread lock should not be held"

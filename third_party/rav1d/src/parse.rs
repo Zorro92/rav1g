@@ -23,6 +23,7 @@ use crate::include::dav1d::picture::Rav1dPicture;
 use crate::in_range::InRange;
 use crate::internal::Rav1dContext;
 use crate::levels::{Av1Block, BlockSize, TxfmSize, TxfmType};
+use crate::log::Rav1dLogger;
 use crate::{gen_picture, rav1d_close, rav1d_flush, rav1d_get_picture, rav1d_open, rav1d_send_data};
 pub use crate::error::Rav1dError;
 
@@ -85,6 +86,9 @@ pub struct ParseFrame<'a> {
     /// [`ParseSink::tile_finish`] comes behind its [`ParseSink::tile_end`], and a worker without a task
     /// asks the sink for work ([`ParseSink::idle_work`]).
     pub tile_tasks: bool,
+    /// The eight reference slots as the parser has them before this frame (for a report of a frame
+    /// that fails: RefValid, the frame of each slot).
+    pub slots: [ParseSlot; 8],
 }
 
 /// A frame header with `show_existing_frame`: the frame in a reference slot is shown.
@@ -120,6 +124,181 @@ pub struct ParseSkip {
     pub refresh_frame_flags: u8,
     pub temporal_id: u8,
     pub spatial_id: u8,
+}
+
+/// A reference slot as the parser has it when a frame begins ([`ParseFrame::slots`]): for a report of
+/// a frame that fails. Nothing of the parse reads it.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct ParseSlot {
+    /// RefValid of the slot (AV1 6.8.2, 7.20).
+    pub valid: bool,
+    /// The slot has a frame (a picture handle of the parser).
+    pub picture: bool,
+    /// The frame of the slot: its order hint, its size (the upscaled width and the height) and, with
+    /// more than one frame in parse, whether its parse has failed (its rows carry the error mark).
+    pub order_hint: u8,
+    pub width: u16,
+    pub height: u16,
+    pub failed: bool,
+}
+
+/// Why the parse of a frame ended with an error ([`ParseFailure`]). It names the check of the parser
+/// that failed; nothing of the parse depends on it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ParseError {
+    /// The symbol decoder of a tile read past the end of the tile's data (AV1 8.2.4: SymbolMaxBits
+    /// below -14): the tile's data ends early or is damaged.
+    SymbolOverread,
+    /// The bits behind the symbols of a tile are not a 1 and zeros (AV1 8.2.4). Checked only with
+    /// `strict_std_compliance`, which rav1g does not set.
+    TrailingBits,
+    /// An intra block copy vector points into the superblock in parse or behind it, and no move fixes
+    /// it (AV1 6.10.25, `is_dv_valid`).
+    IntrabcVector,
+    /// A partition that a 4:2:2 frame does not allow (AV1 6.10.4).
+    Partition422,
+    /// The sink gave no place for the coefficients of a transform block ([`ParseSink::txb`] returned
+    /// null): what the sink ran out of, it says itself.
+    SinkNoRoom,
+    /// A tile size (`tile_size_minus_1`, `TileSizeBytes`) asks for more bytes than the tile group has
+    /// (AV1 6.10.1, 5.11.1).
+    TileSize,
+    /// Memory for the parser's state of the frame (motion field, tasks) could not be had.
+    Memory,
+    /// [`Parser::flush`] stopped the parse of the frame.
+    Flush,
+    /// A reference the frame reads, `ref_frame_idx[n]` (n 0 to 6), failed: with more than one frame
+    /// in parse its rows carry the error mark.
+    Reference(u8),
+    /// The CDFs the frame loads (those of its `primary_ref_frame`'s slot) come from a frame whose parse
+    /// failed (more than one frame in parse).
+    Cdf,
+    /// The frame failed and no check named a reason: the error code of the parse in the place of one.
+    Other,
+}
+
+impl ParseError {
+    /// A short name, one word: what a log or a test looks for.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SymbolOverread => "symbol_overread",
+            Self::TrailingBits => "trailing_bits",
+            Self::IntrabcVector => "intrabc_vector",
+            Self::Partition422 => "partition_422",
+            Self::SinkNoRoom => "sink_no_room",
+            Self::TileSize => "tile_size",
+            Self::Memory => "memory",
+            Self::Flush => "flush",
+            Self::Reference(_) => "reference_failed",
+            Self::Cdf => "cdf_from_failed_frame",
+            Self::Other => "other",
+        }
+    }
+
+    /// What it means, in a few words.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::SymbolOverread => "the symbol decoder read past the end of the tile data (AV1 8.2.4)",
+            Self::TrailingBits => "the trailing bits of the tile data are wrong (AV1 8.2.4)",
+            Self::IntrabcVector => "an intra block copy vector points into the superblock in parse (AV1 6.10.25)",
+            Self::Partition422 => "a partition 4:2:2 does not allow (AV1 6.10.4)",
+            Self::SinkNoRoom => "the sink had no room for the coefficients of a transform block",
+            Self::TileSize => "a tile size is larger than the tile group data (AV1 6.10.1)",
+            Self::Memory => "no memory for the parser's state of the frame",
+            Self::Flush => "the parse was stopped by a flush",
+            Self::Reference(_) => "a reference of the frame failed",
+            Self::Cdf => "the CDFs of primary_ref_frame come from a frame that failed",
+            Self::Other => "no reason recorded",
+        }
+    }
+
+    fn code(self) -> u64 {
+        match self {
+            Self::SymbolOverread => 1,
+            Self::TrailingBits => 2,
+            Self::IntrabcVector => 3,
+            Self::Partition422 => 4,
+            Self::SinkNoRoom => 5,
+            Self::TileSize => 6,
+            Self::Memory => 7,
+            Self::Flush => 8,
+            Self::Reference(n) => 9 | u64::from(n) << 8,
+            Self::Cdf => 10,
+            Self::Other => 11,
+        }
+    }
+
+    fn from_code(code: u64) -> Option<Self> {
+        Some(match code & 0xff {
+            1 => Self::SymbolOverread,
+            2 => Self::TrailingBits,
+            3 => Self::IntrabcVector,
+            4 => Self::Partition422,
+            5 => Self::SinkNoRoom,
+            6 => Self::TileSize,
+            7 => Self::Memory,
+            8 => Self::Flush,
+            9 => Self::Reference((code >> 8) as u8),
+            10 => Self::Cdf,
+            11 => Self::Other,
+            _ => return None,
+        })
+    }
+}
+
+/// Where in the frame a [`ParseError`] happened: the tile (its index, row by row) and the position in
+/// 4x4 luma units of the block or superblock the parser was at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ParsePlace {
+    pub tile: u16,
+    pub x4: u16,
+    pub y4: u16,
+}
+
+/// The first error of a frame's parse ([`ParseSink::frame_failed`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ParseFailure {
+    pub error: ParseError,
+    /// None for an error of the frame as a whole (its setup, its references).
+    pub place: Option<ParsePlace>,
+}
+
+/// The first error of the parse of the frame of a frame context: one word, written once by the check
+/// that fails (any thread), read and cleared when the frame ends. Nothing is written for a frame
+/// whose parse is good but the reset at its begin.
+#[derive(Default)]
+pub(crate) struct FailureCell(std::sync::atomic::AtomicU64);
+
+impl FailureCell {
+    /// A new frame: no error.
+    pub(crate) fn reset(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+
+    /// The parse of the frame fails here, with `error`, in the tile `tile` at the 4x4 luma position
+    /// (`x4`, `y4`), or in the frame (`None`). An error that was recorded first stays.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record(&self, error: ParseError, place: Option<(usize, i32, i32)>) {
+        let mut word = error.code();
+        if let Some((tile, x4, y4)) = place {
+            let clamp = |value: i32| u64::from(value.clamp(0, 0xffff) as u16);
+            word |= 1 << 16 | (tile.min(0x7fff) as u64) << 17 | clamp(x4) << 32 | clamp(y4) << 48;
+        }
+        let _ = self.0.compare_exchange(0, word, Ordering::SeqCst, Ordering::Relaxed);
+    }
+
+    /// The error recorded for the frame, if any; the cell is empty again.
+    pub(crate) fn take(&self) -> Option<ParseFailure> {
+        let word = self.0.swap(0, Ordering::SeqCst);
+        let error = ParseError::from_code(word & 0xffff)?;
+        let place = (word & 1 << 16 != 0).then(|| ParsePlace {
+            tile: (word >> 17 & 0x7fff) as u16,
+            x4: (word >> 32) as u16,
+            y4: (word >> 48) as u16,
+        });
+        Some(ParseFailure { error, place })
+    }
 }
 
 /// A tile whose parse starts, on the thread that parses its first superblock row.
@@ -317,6 +496,16 @@ pub trait ParseSink: Send + Sync {
     /// with `ok` false, on the thread of the flush, while every worker thread is parked, and maybe
     /// without the `tile_finish` of some of its tiles.
     fn frame_end(&self, frame: usize, ok: bool) -> bool;
+
+    /// The parse of the frame has ended with an error: the first check that failed, and where. Comes
+    /// right before the frame's `frame_end` with `ok` false, on the same thread (with the lock of the
+    /// scheduler held when more than one frame is in parse). Not for a frame whose parse was good and
+    /// that the sink failed itself at its `frame_end`.
+    fn frame_failed(&self, _frame: usize, _failure: &ParseFailure) {}
+
+    /// A line of the parser's own log (upstream's `logger`: "Error parsing frame header", ...),
+    /// without its line end. Any thread.
+    fn log(&self, _line: &str) {}
 }
 
 /// The settings of a [`Parser`].
@@ -362,6 +551,14 @@ pub struct Parser {
 
 impl Parser {
     pub fn new(settings: &ParseSettings, sink: Arc<dyn ParseSink>) -> Result<Self, Rav1dError> {
+        // The parser's own log goes to the sink, a line a call (upstream writes a line with one
+        // `writeln!`).
+        let log_sink = sink.clone();
+        let logger = Rav1dLogger::Sink(Arc::new(move |text: &str| {
+            for line in text.lines().filter(|line| !line.is_empty()) {
+                log_sink.log(line);
+            }
+        }));
         let s = Rav1dSettings {
             n_threads: InRange::new(settings.threads.max(1)).ok_or(Rav1dError::InvalidArgument)?,
             max_frame_delay: InRange::new(settings.frames.max(1))
@@ -372,7 +569,7 @@ impl Parser {
             all_layers: true,
             frame_size_limit: settings.frame_size_limit,
             allocator: Default::default(),
-            logger: None,
+            logger: Some(logger),
             strict_std_compliance: false,
             output_invisible_frames: false,
             inloop_filters: Rav1dInloopFilterType::all(),
@@ -529,5 +726,50 @@ impl Parser {
 impl Drop for Parser {
     fn drop(&mut self) {
         rav1d_close(&self.c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_error_of_a_frame_stays_with_its_place() {
+        let cell = FailureCell::default();
+        assert_eq!(cell.take(), None);
+        cell.record(ParseError::SymbolOverread, Some((3, 1919 / 4, 1079 / 4)));
+        // A later check of the same frame (another tile, the catch-all of the superblock) keeps the first.
+        cell.record(ParseError::Other, Some((0, 0, 0)));
+        cell.record(ParseError::Reference(6), None);
+        assert_eq!(
+            cell.take(),
+            Some(ParseFailure {
+                error: ParseError::SymbolOverread,
+                place: Some(ParsePlace { tile: 3, x4: 479, y4: 269 }),
+            })
+        );
+        assert_eq!(cell.take(), None, "taken: the cell is empty again");
+        cell.record(ParseError::Reference(6), None);
+        assert_eq!(cell.take(), Some(ParseFailure { error: ParseError::Reference(6), place: None }));
+        // Every reason comes back as it went in.
+        for error in [
+            ParseError::SymbolOverread,
+            ParseError::TrailingBits,
+            ParseError::IntrabcVector,
+            ParseError::Partition422,
+            ParseError::SinkNoRoom,
+            ParseError::TileSize,
+            ParseError::Memory,
+            ParseError::Flush,
+            ParseError::Reference(0),
+            ParseError::Cdf,
+            ParseError::Other,
+        ] {
+            cell.reset();
+            cell.record(error, Some((40_000, -5, 70_000)));
+            let failure = cell.take().unwrap();
+            assert_eq!(failure.error, error);
+            assert_eq!(failure.place, Some(ParsePlace { tile: 0x7fff, x4: 0, y4: 0xffff }), "clamped");
+        }
     }
 }

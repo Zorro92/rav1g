@@ -38,7 +38,7 @@ use crate::msac::{
 };
 use crate::picture::Rav1dThreadPicture;
 use crate::pixels::Pixels as _;
-use crate::parse::ParseTxb;
+use crate::parse::{ParseError, ParseTxb};
 use crate::scan::DAV1D_SCANS;
 use crate::strided::Strided as _;
 use crate::tables::{
@@ -747,6 +747,19 @@ fn decode_coefs<BD: BitDepth>(
         },
     );
     if dst.is_null() {
+        // rav1g: the reason, for the sink, at the block's luma position.
+        let (ss_hor, ss_ver) = if plane != 0 {
+            (
+                (f.cur.p.layout != Rav1dPixelLayout::I444) as c_int,
+                (f.cur.p.layout == Rav1dPixelLayout::I420) as c_int,
+            )
+        } else {
+            (0, 0)
+        };
+        f.parse_failure.record(
+            ParseError::SinkNoRoom,
+            Some((ts_idx, pos.0 << ss_hor, pos.1 << ss_ver)),
+        );
         return Err(());
     }
     let put = |index: u16, value: c_int| {

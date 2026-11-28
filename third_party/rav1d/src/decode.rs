@@ -39,7 +39,8 @@ use crate::include::dav1d::headers::{
 };
 use crate::include::dav1d::picture::Rav1dPicture;
 use crate::parse::{
-    ParseBlock, ParseFrame, ParseHdrMetadata, ParseLrUnit, ParsePalette, ParseSuperblock, ParseTile,
+    ParseBlock, ParseError, ParseFailure, ParseFrame, ParseHdrMetadata, ParseLrUnit, ParsePalette,
+    ParseSlot, ParseSuperblock, ParseTile,
 };
 use crate::internal::{
     Bxy, Rav1dContext, Rav1dContextTaskType, Rav1dFrameContext,
@@ -1698,6 +1699,9 @@ fn decode_b(
         }
         // error out if mv still overlaps with the current superblock
         if src_bottom > sby && src_right > sbx {
+            // rav1g: the reason, for the sink.
+            f.parse_failure
+                .record(ParseError::IntrabcVector, Some((t.ts, t.b.x, t.b.y)));
             return Err(());
         }
 
@@ -2946,6 +2950,9 @@ fn decode_sb(
                         | BlockPartition::RightSplit
                 )
             {
+                // rav1g: the reason, for the sink.
+                f.parse_failure
+                    .record(ParseError::Partition422, Some((t.ts, t.b.x, t.b.y)));
                 return Err(());
             }
             if debug_block_info!(f, t.b) {
@@ -3148,6 +3155,9 @@ fn decode_sb(
             let pc = &mut ts_c.cdf.m.partition[bl as usize][ctx as usize];
             is_split = rav1d_msac_decode_bool(&mut ts_c.msac, gather_left_partition_prob(pc, bl));
             if f.cur.p.layout == Rav1dPixelLayout::I422 && !is_split {
+                // rav1g: the reason, for the sink.
+                f.parse_failure
+                    .record(ParseError::Partition422, Some((t.ts, t.b.x, t.b.y)));
                 return Err(());
             }
             if debug_block_info!(f, t.b) {
@@ -3572,6 +3582,9 @@ pub(crate) fn rav1d_decode_tile_sbrow(
     for bx in (ts.tiling.col_start..ts.tiling.col_end).step_by(sb_step as usize) {
         t.b.x = bx;
         if c.flush.load(Ordering::Acquire) {
+            // rav1g: the reason, for the sink.
+            f.parse_failure
+                .record(ParseError::Flush, Some((t.ts, t.b.x, t.b.y)));
             return Err(());
         }
         let cdef_idx = &f.lf.mask[t.lf_mask.unwrap()].cdef_idx;
@@ -3671,7 +3684,12 @@ pub(crate) fn rav1d_decode_tile_sbrow(
             &mut FrameThreadPassState::First(&mut f.ts[t.ts].context.try_lock().unwrap()),
             root_bl,
             EdgeIndex::root(),
-        )?;
+        )
+        // rav1g: each check below records its reason; this keeps the place of one that has none.
+        .inspect_err(|()| {
+            f.parse_failure
+                .record(ParseError::Other, Some((t.ts, t.b.x, t.b.y)))
+        })?;
         parse_superblock(c, f, t, root_bl, &lr_units[..n_lr_units]);
         if t.b.x & 16 != 0 || f.seq_hdr().sb128 != 0 {
             t.a += 1;
@@ -3716,6 +3734,9 @@ pub(crate) fn rav1d_decode_tile_sbrow(
 
     // error out on symbol decoder overread
     if ts.context.try_lock().unwrap().msac.cnt <= -15 {
+        // rav1g: the reason, for the sink.
+        f.parse_failure
+            .record(ParseError::SymbolOverread, Some((t.ts, t.b.x, t.b.y)));
         return Err(());
     }
     if t.b.y + sb_step >= ts.tiling.row_end {
@@ -3726,7 +3747,12 @@ pub(crate) fn rav1d_decode_tile_sbrow(
         && (t.b.y >> f.sb_shift) + 1
             >= f.frame_hdr().tiling.row_start_sb[tile_row as usize + 1].into()
     {
-        return check_trailing_bits_after_symbol_coder(&ts.context.try_lock().unwrap().msac);
+        // rav1g: the reason, for the sink.
+        return check_trailing_bits_after_symbol_coder(&ts.context.try_lock().unwrap().msac)
+            .inspect_err(|()| {
+                f.parse_failure
+                    .record(ParseError::TrailingBits, Some((t.ts, t.b.x, t.b.y)))
+            });
     }
     Ok(())
 }
@@ -3945,6 +3971,8 @@ pub(crate) fn rav1d_decode_frame_init_cdf(
                 data.len()
             } else {
                 if n_bytes > data.len() {
+                    // rav1g: the reason, for the sink.
+                    f.parse_failure.record(ParseError::TileSize, Some((j, 0, 0)));
                     return Err(Rav1dError::InvalidArgument);
                 }
                 let (cur_data, rest_data) = CArc::split_at(data, n_bytes);
@@ -3956,6 +3984,8 @@ pub(crate) fn rav1d_decode_frame_init_cdf(
                     + 1;
                 data = rest_data;
                 if tile_sz > data.len() {
+                    // rav1g: the reason, for the sink.
+                    f.parse_failure.record(ParseError::TileSize, Some((j, 0, 0)));
                     return Err(Rav1dError::InvalidArgument);
                 }
                 tile_sz
@@ -4092,6 +4122,21 @@ pub(crate) fn rav1d_decode_frame_exit(
     // rav1g: the sink is told that the parse of the frame has ended.
     // A frame the sink could not take fails like a frame with damaged data.
     if mem::take(&mut f.sink_begun) {
+        // The first check that failed, or what the error of the parse says.
+        let failure = f.parse_failure.take();
+        if let Err(error) = retval {
+            let failure = failure.unwrap_or(ParseFailure {
+                error: if c.flush.load(Ordering::SeqCst) {
+                    ParseError::Flush
+                } else if error == Rav1dError::OutOfMemory {
+                    ParseError::Memory
+                } else {
+                    ParseError::Other
+                },
+                place: None,
+            });
+            c.sink.frame_failed(f.sink_frame, &failure);
+        }
         if !c.sink.frame_end(f.sink_frame, retval.is_ok()) && retval.is_ok() {
             retval = Err(Rav1dError::InvalidArgument);
             task_thread.error.store(1, Ordering::SeqCst);
@@ -4263,6 +4308,8 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
     };
 
     let mut f = fc.data.try_write().unwrap();
+    // rav1g: no error of the frame's parse yet.
+    f.parse_failure.reset();
     f.seq_hdr = state.seq_hdr.clone();
     f.frame_hdr = mem::take(&mut state.frame_hdr);
     let seq_hdr = f.seq_hdr.clone().unwrap();
@@ -4600,6 +4647,19 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
                 mastering_display: state.mastering_display.as_deref(),
             },
             tile_tasks: c.tc.len() > 1,
+            slots: array::from_fn(|i| {
+                let slot = &state.refs[i].p;
+                ParseSlot {
+                    valid: state.ref_valid & (1 << i) != 0,
+                    picture: slot.p.data.is_some(),
+                    order_hint: slot.p.frame_hdr.as_ref().map_or(0, |hdr| hdr.frame_offset),
+                    width: slot.p.p.w.clamp(0, 0xffff) as u16,
+                    height: slot.p.p.h.clamp(0, 0xffff) as u16,
+                    failed: slot.progress.as_ref().is_some_and(|progress| {
+                        progress[1].load(Ordering::Relaxed) == FRAME_ERROR
+                    }),
+                }
+            }),
         };
         match c.sink.frame_begin(&parse_frame) {
             Ok(sink_frame) => {
