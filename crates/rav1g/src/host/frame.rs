@@ -30,7 +30,7 @@ use super::output::{copy_output, frame_unreferenced, output_image, prepare_fused
 use super::perf::{
     perf_add, perf_add_memset, perf_begin_command_buffer, perf_detail_mode, perf_lap, perf_now, perf_resolve,
 };
-use super::pool::{CHUNK_ITEMS, COEF_CHUNK, Kind, Take};
+use super::pool::{CHUNK_ITEMS, COEF_CHUNK, Kind, Take, TakeFailure};
 use super::postfilter::cdef_looprestoration;
 use super::prediction::{inter_ext_borders, prediction_gen_blocks, prediction_run_all};
 use super::stage_buffers::MEMORY_GUARD_MARGIN_BUFFER;
@@ -779,6 +779,7 @@ pub(crate) unsafe fn setup_frame_begin(
                 pieces.cells_left = 0;
                 pieces.coef_values = 0;
                 pieces.coef_run = 0;
+                pieces.failure = None;
             }
             td.tile_pieces = td.pieces.as_mut_ptr();
             td.index_lists.resize_with(tiles.max(td.index_lists.len()), Vec::new);
@@ -1286,13 +1287,20 @@ unsafe fn take_piece(
 ) -> Option<(usize, usize, *mut GpuBufferObject)> {
     // SAFETY: the caller's contract.
     unsafe {
-        let pools = (*dec).pools.as_deref()?;
+        // Why the take gave nothing, for the report of the frame (`PARSE FAILED`).
+        let failed = |pieces: &mut TilePieces, why| {
+            pieces.failure.get_or_insert((kind, why));
+            None
+        };
+        let Some(pools) = (*dec).pools.as_deref() else {
+            return failed(pieces, TakeFailure::NoPools);
+        };
         let k = kind as usize;
         // A piece, and never more than the tile can still need: a chunk is the worst case of a cell.
         let limit = pieces.cells - pieces.chunks_taken[k];
         let want = pools.piece(kind, usize::try_from(pieces.cells_left).unwrap_or(0)).min(limit);
         if want == 0 {
-            return None;
+            return failed(pieces, TakeFailure::NothingLeft);
         }
         let perf_t = super::perf::av1_perf_ticks();
         let worst = super::pool_buffers::worst(&*dec);
@@ -1324,9 +1332,10 @@ unsafe fn take_piece(
                         CHUNK_ITEMS[k]
                     ),
                 );
-                None
+                failed(pieces, TakeFailure::Full)
             }
-            Take::Refused | Take::Stopped => None,
+            Take::Refused => failed(pieces, TakeFailure::Refused),
+            Take::Stopped => failed(pieces, TakeFailure::Stopped),
         }
     }
 }

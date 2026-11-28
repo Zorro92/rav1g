@@ -129,6 +129,65 @@ four frames in parse, through `rav1g.h` too). `testing/conformance/flush_check.p
 flush: streams that jump from a few units of their start to such a cut point (forward and back), a
 flush in between, with frames in flight, after a drain with the images refused, twice in a row.
 
+## When the parse of a frame fails: `PARSE FAILED`
+
+A frame whose tile data cannot be parsed fails with `RAV1G_STATUS_CORRUPT_FRAME`. The decoder says why
+twice, with the same text: in the error detail (`rav1g_decoder_error_detail`, behind "Failed to decode
+tile data: ") and in one log line that is not an error (`rav1g_set_log_callback`, `is_error` false),
+`PARSE FAILED <text>`. Neither is part of the interface (the words may change); nothing in `rav1g.h`
+changed for them. The text is made only for a frame that fails; a frame that does not fail costs a
+store and a copy of a few numbers. The reason, its place, the frame type, the show flags,
+`primary_ref_frame`, RefValid and `ref_frame_idx` come first, so an application that cuts the detail to
+240 characters keeps them. An example (a stream whose tile data was cut, `testing/conformance/cut_tile_check.py`):
+
+```text
+PARSE FAILED symbol_overread tile 0 sb (1,5) 4x4 (80,16); INTER_FRAME show_frame=0 showable_frame=0
+show_existing_frame=0 primary_ref_frame=7 RefValid=11111111 ref_frame_idx=0,1,2,3,4,5,6; frame=1 unit=2
+units_since_flush=2 frames_since_flush=2 flushes=0; refresh_frame_flags=0x40 error_resilient_mode=0
+frame_refs_short_signaling=0 order_hint=8; size=352x288 upscaled=352 render=352x288 use_superres=0
+tiles=1x1; apply_grain=0 update_grain=0; seq max=352x288 still_picture=0 reduced_still_picture_header=0
+op=0/1 idc=0x0; slots 0-7:V0@352x288; host refs 0-6:0@352x288; the symbol decoder read past the end of
+the tile data (AV1 8.2.4)
+```
+
+(one line in the log). The parts:
+
+- **The reason**, one word, and where: the tile (its index, row by row), the superblock (row, column)
+  and the 4x4 luma position the parser was at. The parser's reasons (`ParseError` of
+  `third_party/rav1d/src/parse.rs`): `symbol_overread` (the tile's symbol decoder read past its data,
+  AV1 8.2.4: data that ends early, damaged data, or data decoded with CDFs that are not the encoder's),
+  `tile_size` (a tile size larger than the tile group, 6.10.1; the tile only), `intrabc_vector` (an
+  intra block copy vector into the superblock in parse, 6.10.25), `partition_422`, `trailing_bits`
+  (not checked by rav1g), `sink_no_room` (see below), `memory`, `flush`, `reference_failed <ref>` and
+  `cdf_from_failed_frame` (with more than one frame in parse: a reference, or the frame its CDFs come
+  from, failed), `other` (no check named one). A tile that ran out of what the decoder's pools give is
+  `sink_<what> tile <t> sb (r,c) 4x4 (x,y), <pool> pool: <why>`: `<what>` is `mode_info`, `coefs`,
+  `coefs_piece` (a piece without room for one transform block) or `transform_blocks`; `<why>` is
+  `full`, `refused (could not grow)`, `stopped (release, panic or flush)`, `no pools`, or `the tile has
+  taken a chunk for each of its cells` (it asks for more than it can need).
+- **The frame**: its type, `show_frame`, `showable_frame`, `show_existing_frame`, `primary_ref_frame`;
+  `RefValid` of the eight slots as the parser has them before the frame (slot 0 first, AV1 6.8.2,
+  7.20); `ref_frame_idx` (`-` for an intra frame); `frame` the decoder's number of the frame (from 0,
+  that of its `MEMORY` lines), `unit` the decode calls since the decoder was created and
+  `units_since_flush` since the last `rav1g_decoder_flush` (this call counted), `frames_since_flush` the
+  frames begun since the flush (this one counted), `flushes`; `refresh_frame_flags`,
+  `error_resilient_mode`, `frame_refs_short_signaling`, the order hint, the frame size, the upscaled
+  width and the render size, `use_superres`, the tile columns x rows; `apply_grain`, `update_grain` and,
+  with `update_grain` 0, `film_grain_params_ref_idx~<slot>`: the parser keeps the parameters it loaded,
+  not the index, so this is the reference whose parameters they are (`?` when none is).
+- **The sequence**: `max_frame_width/height`, `still_picture`, `reduced_still_picture_header`, the
+  operating point decoded / the sequence's count, and its idc.
+- **The slots** as the parser had them before the frame: `V` RefValid (`-` not), the order hint and size
+  of the slot's frame, `!` a frame whose parse failed (more than one frame in parse), `none` no frame; a
+  run of equal slots is written once (`0-7:`). **The host's references** by the index of
+  `ref_frame_idx` (inter frames): the order hint and size of the frame the decoder has for it, `nobuf`
+  without a frame buffer, `FAILED`, `empty`.
+- Last, the reason in words.
+
+The parser's own log, which went nowhere before (upstream's "Error parsing frame header", "Error parsing
+OBU data", "Unknown OBU type ..."), comes to the same callback as lines that are not errors, `RAV1D
+<line>`. `rav1g-dec` prints the `PARSE FAILED` and `RAV1D` lines as they are.
+
 ## The image pool: `get_image` waits, it does not fail
 
 `Rav1gOutput::get_image` either fills the image and returns 0, or returns another value, and then

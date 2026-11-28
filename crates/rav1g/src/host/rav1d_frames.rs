@@ -268,6 +268,10 @@ pub(super) struct Entry {
     pub parse_start: i64,
     /// The timers of the frame.
     pub acc: av1_perf_accum,
+    /// The numbers of the frame for the report of a failure, and the report when its parse failed
+    /// (`SinkHost::frame_failed`, `parse_failure.rs`).
+    pub note: super::parse_failure::FrameNote,
+    pub failure: Option<String>,
 }
 
 /// What the threads share of the queue, under its lock.
@@ -330,6 +334,8 @@ impl Frames {
                     parse_start: 0,
                     // SAFETY: numbers; all zero is a value.
                     acc: unsafe { std::mem::zeroed() },
+                    note: Default::default(),
+                    failure: None,
                 })
             })
             .collect();
@@ -617,12 +623,23 @@ impl Frames {
                 release_frame(dec, entry.td);
                 // The error first, then the mark: a frame that begins and finds the mark fails with
                 // an error of its own, which is told behind this one (`rav1g_rav1d_decode`).
+                let failure = entry.failure.take();
+                if let (false, Some(text)) = (ok, &failure) {
+                    // Why, which frame and its header (`parse_failure.rs`): a log line that is not an
+                    // error, and the detail of the call that returns the error.
+                    super::log::log(false, &format!("PARSE FAILED {text}"));
+                }
                 self.fail(
                     sys::AOM_CODEC_CORRUPT_FRAME,
-                    if ok {
-                        "Failed to decode tile data: a reference of the frame failed, so the frame is not decoded"
-                    } else {
-                        "Failed to decode tile data: the parse of the frame ended with an error"
+                    match (ok, failure) {
+                        (false, Some(text)) => format!("Failed to decode tile data: {text}"),
+                        (false, None) => {
+                            "Failed to decode tile data: the parse of the frame ended with an error".into()
+                        }
+                        (true, _) => {
+                            "Failed to decode tile data: a reference of the frame failed, so the frame is not decoded"
+                                .into()
+                        }
                     },
                 );
                 descriptions.fail(entry.cur);

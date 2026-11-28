@@ -60,7 +60,10 @@ const PLAYER_SMOKE_TIMEOUT_S: i32 = 1500;
 static VERBOSE: AtomicBool = AtomicBool::new(false);
 
 fn decoder_log_line(is_error: bool, line: &str) {
-    if ["MEMSTATS ", "SKIPPED ", "FLUSH ", "PIPELINE "].iter().any(|kind| line.starts_with(kind)) {
+    if ["MEMSTATS ", "SKIPPED ", "FLUSH ", "PIPELINE ", "PARSE FAILED ", "RAV1D "]
+        .iter()
+        .any(|kind| line.starts_with(kind))
+    {
         // -memstats, the frames skipped at a start in the middle of a stream, the parts of a flush's
         // time, and what the pipeline states took and when they were compiled (-prepare, -preparetest):
         // the lines of the decoder as they are.

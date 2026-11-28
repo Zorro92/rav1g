@@ -409,6 +409,8 @@ pub struct TilePieces {
     /// is writing began (for the statistics of `mem_stats.rs`).
     pub coef_values: i64,
     pub coef_run: c_int,
+    /// The first take of a pool that gave the tile nothing, and why (for the report of its frame).
+    pub failure: Option<(super::pool::Kind, super::pool::TakeFailure)>,
 }
 
 /// The memory of the edges of the intra wavefront of the frames of a slot (`blocks::WaveEdges`). It grows

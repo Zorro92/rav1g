@@ -56,6 +56,15 @@ CASES = [
     ('onetile', 'aom/av1-1-b8-23-film_grain-50.ivf', 1, 'Failed to decode tile data'),
     ('tiles', 'svt/syn-tiles-10b-1080p.ivf', 5, 'Truncated packet or corrupt tile size'),
 ]
+# The reasons the parse pass gives for the damaged frame (the `PARSE FAILED <reason> ...` line of the
+# decoder's log and its error detail, ParseError::name of third_party/rav1d/src/parse.rs): the tile data
+# of the one tile ends early, so its symbol decoder reads past it (AV1 8.2.4); with several tiles the cut
+# falls into a tile in front of the last one, whose tile_size_minus_1 then asks for more bytes than are
+# left (AV1 6.10.1), or into the last one.
+REASONS = {
+    'onetile': ('symbol_overread',),
+    'tiles': ('tile_size', 'symbol_overread'),
+}
 CLEAN = 'aom/av1-1-b8-01-size-66x66.ivf'
 DEVICE_REMOVED = 'the D3D12 device was removed'
 WORK = 'cuttest'
@@ -201,6 +210,15 @@ def run_tool(args, cases, problems):
     for case in cases:
         name = case['name']
         status, frames, matched, detail = results.get(name + '-cut', ('none', 0, 0, ''))
+        # The reason: in the detail of the error and in a PARSE FAILED line of the log (the tasks of the
+        # process share the log; every case has a reason of its own or one of the same kind).
+        reasons = REASONS[name]
+        if not any(('%s: %s ' % (RAV1D_WORDS, reason)) in detail for reason in reasons):
+            problems.append('%s: %s-cut: the detail "%s" does not name the reason (%s)' % (
+                label, name, detail, ' or '.join(reasons)))
+        if not any(re.search(r'^PARSE FAILED %s .*; frame=\d+ unit=\d+ ' % reason, text, re.M)
+                   for reason in reasons):
+            problems.append('%s: %s-cut: no "PARSE FAILED %s ..." line in the log' % (label, name, ' or '.join(reasons)))
         if status != 'error' or case['words'] not in detail:
             problems.append('%s: %s-cut ended as %s (%s); a decode error with "%s" was expected' % (
                 label, name, status, detail, case['words']))

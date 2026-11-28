@@ -77,6 +77,44 @@ pub(crate) enum Kind {
 
 impl Kind {
     pub(crate) const ALL: [Kind; KINDS] = [Kind::ModeInfo, Kind::Coefs, Kind::Txb];
+
+    /// The pool's name in a log line.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Kind::ModeInfo => "mode info",
+            Kind::Coefs => "coefficient",
+            Kind::Txb => "transform block",
+        }
+    }
+}
+
+/// Why a tile's take of a pool gave it nothing (`frame::take_piece`), for the report of its frame
+/// (`PARSE FAILED`, `parse_failure.rs`). Nothing else reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TakeFailure {
+    /// The decoder has no pools.
+    NoPools,
+    /// The tile has taken as many chunks of the pool as it has cells (a chunk is the worst case of a
+    /// cell): it asks for more than it can need.
+    NothingLeft,
+    /// [`Take::Full`].
+    Full,
+    /// [`Take::Refused`]: the pool could not grow (memory budget, allocation).
+    Refused,
+    /// [`Take::Stopped`]: the decoder is released, stopped with a panic, or a flush drops the frames.
+    Stopped,
+}
+
+impl TakeFailure {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            TakeFailure::NoPools => "no pools",
+            TakeFailure::NothingLeft => "the tile has taken a chunk for each of its cells",
+            TakeFailure::Full => "full",
+            TakeFailure::Refused => "refused (could not grow)",
+            TakeFailure::Stopped => "stopped (release, panic or flush)",
+        }
+    }
 }
 
 /// The mode info records of a chunk: a 64x64 area of 4x4 blocks.

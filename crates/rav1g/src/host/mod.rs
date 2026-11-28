@@ -63,6 +63,7 @@ pub(crate) use mem_stats::av1_set_memory_stats;
 mod memory;
 pub(crate) mod obu;
 mod output;
+mod parse_failure;
 mod perf;
 mod pipeline_schedule;
 mod pool;

@@ -62,7 +62,7 @@ use rav1g_parse::rav1d::parse::{
     ParseColorCodes, ParseFrame, ParseHdrMetadata, ParsePalette, ParseSettings, ParseShowExisting, ParseSkip,
     ParseSuperblock, ParseTile, Parser,
 };
-use rav1g_parse::sink::{FrameMemory, ModeInfoPiece, Sink, SinkHost, SinkTimer, TileMemory};
+use rav1g_parse::sink::{FrameFailure, FrameMemory, ModeInfoPiece, Sink, SinkHost, SinkTimer, TileMemory};
 
 use super::completion::{rav1g_decode_sef_begin, rav1g_decode_sef_submit, start_completion_thread};
 use super::frame::{
@@ -73,6 +73,7 @@ use super::frame::{
     write_palette,
 };
 use super::log::log;
+use super::parse_failure::{FrameNote, HostRef, SequenceNote};
 use super::perf::{av1_perf_ticks, frame_timers, perf_add, perf_add_ticks};
 use super::rav1d_frames::{Descriptions, Entry, Failure, Frames, zeroed_box};
 use super::thread::spawn_thread;
@@ -130,6 +131,17 @@ struct State {
     skipped: u64,
     skipped_shown: u64,
     skipped_total: u64,
+    /// For the report of a frame whose parse fails (`PARSE FAILED`, `parse_failure.rs`): the sequence,
+    /// the decode calls since the creation and since the last flush, the flushes, the frames begun
+    /// since the last flush; with one frame in parse the numbers of the frame in parse and the text of
+    /// its report when it fails (`frame_failed`, read by its `frame_end`).
+    seq_note: SequenceNote,
+    units: u64,
+    units_since_flush: u64,
+    flushes: u64,
+    frames_since_flush: u64,
+    note: FrameNote,
+    failure_text: Option<String>,
 }
 
 impl State {
@@ -155,6 +167,25 @@ impl State {
             skipped: 0,
             skipped_shown: 0,
             skipped_total: 0,
+            seq_note: SequenceNote::default(),
+            units: 0,
+            units_since_flush: 0,
+            flushes: 0,
+            frames_since_flush: 0,
+            note: FrameNote::default(),
+            failure_text: None,
+        }
+    }
+
+    /// A frame begins: its numbers for the report of a failure.
+    fn note_frame(&mut self) -> FrameNote {
+        self.frames_since_flush += 1;
+        FrameNote {
+            units: self.units,
+            units_since_flush: self.units_since_flush,
+            flushes: self.flushes,
+            frames_since_flush: self.frames_since_flush,
+            seq: self.seq_note,
         }
     }
 
@@ -451,6 +482,41 @@ unsafe fn film_grain(
     pars.bit_depth = 8 + 2 * u32::from(seq.hbd);
     cur.film_grain_params = *pars;
     cur.film_grain_params_present = seq.film_grain_present;
+}
+
+/// The references of a frame as the host has them (`ref_frame_idx[i]` for `i` 0 to 6: `reference(i)`),
+/// for the report of a frame whose parse failed. `grain`: the frame's film grain parameters.
+///
+/// # Safety
+/// `reference(i)` is null or a description of `descriptions` with a reference.
+unsafe fn host_refs(
+    descriptions: &Descriptions,
+    reference: impl Fn(usize) -> *mut RefCntBuffer,
+    grain: &aom_film_grain_t,
+) -> [Option<HostRef>; 7] {
+    // The parameters but for the seed and the update flag: what update_grain 0 loads from a reference.
+    let without_seed = |pars: &aom_film_grain_t| {
+        let mut pars = *pars;
+        pars.random_seed = 0;
+        pars.update_parameters = 0;
+        pars
+    };
+    let grain = without_seed(grain);
+    std::array::from_fn(|i| {
+        let frame = reference(i);
+        // SAFETY: the caller's contract.
+        let description = unsafe { frame.as_ref()? };
+        Some(HostRef {
+            order_hint: description.order_hint,
+            width: description.width,
+            height: description.height,
+            has_buffer: !description.buf.hw_buffer.is_null(),
+            // SAFETY: a description of the list.
+            failed: unsafe { descriptions.failed(frame) },
+            grain_same: description.film_grain_params_present != 0
+                && film_grain_bytes(&without_seed(&description.film_grain_params)) == film_grain_bytes(&grain),
+        })
+    })
 }
 
 /// The error of a frame whose setup's second part (`setup_frame_end`) returned `code`, or none.
@@ -890,6 +956,8 @@ impl SlotHost {
             entry.shown = false;
             entry.td = std::ptr::null_mut();
             entry.acc = std::mem::zeroed();
+            entry.note = state.note_frame();
+            entry.failure = None;
             // The timers of this thread are the frame's until the setup is through.
             let _timers = frame_timers(&raw mut entry.acc);
             // The frame is the next in decode order; its slot, when the frames before it leave one (the
@@ -1070,6 +1138,7 @@ impl SinkHost for SlotHost {
             let point = usize::try_from(state.pbi.operating_point).unwrap_or(0);
             let point = if point < usize::from(seq.num_operating_points) { point } else { 0 };
             state.pbi.current_operating_point = c_int::from(seq.operating_points[point].idc);
+            state.seq_note = SequenceNote::of(seq, point);
         }
         Ok(())
     }
@@ -1187,6 +1256,8 @@ impl SinkHost for SlotHost {
         unsafe {
             let state = self.state();
             state.report_skipped();
+            state.note = state.note_frame();
+            state.failure_text = None;
             let hdr = frame.frame_hdr;
             let dec = self.dec;
             if matches!(hdr.frame_type, Rav1dFrameType::Inter | Rav1dFrameType::Switch) {
@@ -1329,6 +1400,44 @@ impl SinkHost for SlotHost {
         }
     }
 
+    fn frame_failed(&self, sink_frame: usize, failure: &FrameFailure<'_>) {
+        // SAFETY: the thread that ends the frame, right before its `frame_end`: with one frame in parse
+        // the thread of the decode call, with no tile in parse; with more, the frame's entry is this
+        // thread's until its `frame_end`. The descriptions the frame names hold references.
+        unsafe {
+            let hdr = failure.hdr;
+            let pool = |td: *const av1_frame_thread_data| {
+                let shortage = failure.shortage?;
+                td.as_ref()?.pieces.get(shortage.tile)?.failure
+            };
+            match &self.frames {
+                Some(frames) => {
+                    let entry = &mut *frames.entry(frames.entry_of(sink_frame));
+                    let grain = &entry.header.common.film_grain_params;
+                    let refs = host_refs(&frames.descriptions, |i| entry.refs[i], grain);
+                    let number = entry.td.as_ref().map_or(-1, |td| i64::from(td.frame_number));
+                    entry.failure =
+                        Some(super::parse_failure::report(failure, &entry.note, number, &refs, pool(entry.td)));
+                }
+                None => {
+                    let state = self.state();
+                    let map = state.map;
+                    let grain = state.pbi.common.film_grain_params;
+                    let refs = host_refs(&state.descriptions, |i| map[hdr.refidx[i] as usize & 7], &grain);
+                    let td = (*self.dec).curr_frame_data;
+                    let number = td.as_ref().map_or(-1, |td| i64::from(td.frame_number));
+                    state.failure_text =
+                        Some(super::parse_failure::report(failure, &state.note, number, &refs, pool(td)));
+                }
+            }
+        }
+    }
+
+    fn log(&self, line: &str) {
+        // rav1d's own log ("Error parsing frame header", ...): a line that is not an error.
+        log(false, &format!("RAV1D {line}"));
+    }
+
     fn frame_end(&self, sink_frame: usize, ok: bool) -> bool {
         if let Some(frames) = &self.frames {
             // The parse of the frame has ended, on whichever thread parsed its last part: the frame
@@ -1391,6 +1500,11 @@ impl SinkHost for SlotHost {
                         sys::AOM_CODEC_MEM_ERROR,
                         "Failed to decode the frame: a buffer it needs larger did not fit the memory",
                     );
+                } else if let Some(text) = state.failure_text.take() {
+                    // Why, which frame and its header (`parse_failure.rs`): a log line that is not an
+                    // error, and the detail of the decode call.
+                    log(false, &format!("PARSE FAILED {text}"));
+                    state.fail(sys::AOM_CODEC_CORRUPT_FRAME, format!("Failed to decode tile data: {text}"));
                 } else {
                     state.fail(
                         sys::AOM_CODEC_CORRUPT_FRAME,
@@ -1587,6 +1701,9 @@ impl Rav1dHost {
             let state = host.state();
             state.clear_map(dec);
             state.failure = None;
+            state.flushes += 1;
+            state.units_since_flush = 0;
+            state.frames_since_flush = 0;
             if frames.is_none() {
                 // A frame of the last call that failed between its setup and its submission still has
                 // its slot: back to the pool now, as the next frame would give it back.
@@ -1789,6 +1906,8 @@ pub(crate) unsafe extern "C" fn rav1g_rav1d_decode(
             state.unit = data;
             state.unit_len = size;
             state.failure = None;
+            state.units += 1;
+            state.units_since_flush += 1;
             state.pbi.user_priv = user_priv;
             state.pbi.output_all_layers = output_all_layers;
             // The operating point: a change since the last call goes to the parser, which takes it at
