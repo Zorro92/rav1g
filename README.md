@@ -12,7 +12,7 @@ the C++ decoder it was ported from lives on in branch `cpp` (release `v0.3.0`).
 
 Built from (measured from the CI build of `rav1g.dll`):
 
-[![The languages rav1g.dll is built from](https://raw.githubusercontent.com/Zorro92/rav1g/badges/languages.svg)](https://github.com/Zorro92/rav1g/blob/badges/languages.json)
+[![The languages rav1g.dll is built from](https://raw.githubusercontent.com/getbale/rav1g/badges/languages.svg)](https://github.com/getbale/rav1g/blob/badges/languages.json)
 
 The bar counts the bytes of the source files that the release build of the library recorded as its
 inputs (Rust, the assembly of rav1d's parse pass, the HLSL of the shaders in it; no C), written by

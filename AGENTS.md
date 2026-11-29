@@ -31,7 +31,7 @@ work runs, buffer and pool sizes, threads, CPU against GPU, copies and bit depth
 messages or docs where the decision is made.
 
 Measured on the console for a normal app with the `hevcPlayback` capability (the owner's source of truth
-is "Measured limits" in [Bale's docs/gpu-tone-map.md](https://github.com/Zorro92/bale-for-silo/blob/main/docs/gpu-tone-map.md)):
+is "Measured limits" in [Bale's docs/gpu-tone-map.md](https://github.com/getbale/bale-for-silo/blob/main/docs/gpu-tone-map.md)):
 
 | Resource | Limit |
 | --- | --- |
@@ -45,7 +45,7 @@ is "Measured limits" in [Bale's docs/gpu-tone-map.md](https://github.com/Zorro92
 | Dependent dispatches | each step of a chain of dependent compute dispatches costs about 18 us fixed (dispatch and barrier) plus the latency of its slowest thread group; an intra wavefront step on heavy 4K frames takes 40-45 us, and each extra group in a step adds only about 0.1 us (measured with `-intrasteptime`, docs/test-player.md "Intra step timing") |
 
 **rav1g's envelope during 4K AV1 playback in Bale** ("Now: rav1g's envelope" in
-[Bale's docs/resource-budget.md](https://github.com/Zorro92/bale-for-silo/blob/main/docs/resource-budget.md)).
+[Bale's docs/resource-budget.md](https://github.com/getbale/bale-for-silo/blob/main/docs/resource-budget.md)).
 It is a ceiling, not a target: the goal is the smoothest playback, and at equal performance less usage.
 
 | Resource | rav1g may use at most |

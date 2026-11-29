@@ -1,6 +1,6 @@
 # GPU AV1 decoder: history and results
 
-This record started in the Bale repository (<https://github.com/Zorro92/bale-for-silo>), a UWP
+This record started in the Bale repository (<https://github.com/getbale/bale-for-silo>), a UWP
 media client whose software AV1 path (dav1d) stutters on heavy 4K content on Xbox Series consoles.
 It moved here with the decoder. References to `gpu-film-grain.md` and `player-plan.md` are Bale
 documents. The test player changes named "patch 0001-0004" below are now the first four commits

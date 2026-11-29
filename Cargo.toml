@@ -20,7 +20,7 @@ version = "0.9.0-alpha.2"
 edition = "2024"
 rust-version = "1.99"
 license = "BSD-2-Clause"
-repository = "https://github.com/Zorro92/rav1g"
+repository = "https://github.com/getbale/rav1g"
 publish = false
 
 [workspace.dependencies]
