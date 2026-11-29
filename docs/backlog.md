@@ -58,6 +58,12 @@ second; the heaviest one-tile 4K streams first (the 40 Mbps bar, the 60 Mbps cli
 
 ## Smaller items
 
+- **A missing `PIPELINE states` line.** In one of four console launches of the test player with
+  `-prepare 10,pq` (2026-11-28) the line of the device's batch did not appear, although the batch was
+  complete (the `MEMORY ... after the pipeline states` line followed). The line is written by the thread
+  that completes the batch's last state, after it wakes the waiters (`pipeline_schedule.rs`); seen once,
+  cosmetic.
+
 - **The display pass's PQ 2:1 cost** rose 0.10 ms (1.49 to 1.59 ms a 4K frame) with the block paths'
   chroma window, with the same 2:1 instructions in the listing; two pipelines a mode did not help
   ([stage-fusion.md](stage-fusion.md), "Tried: two pipelines a mode"). 0.6 % of a 60 fps
