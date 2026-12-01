@@ -505,10 +505,12 @@ typedef void (*av1_log_cb_fn_t)(void *priv, int is_error, const char *line);
  * before the pipeline cache and the decoder are created. */
 void av1_set_log_callback(av1_log_cb_fn_t cb, void *priv);
 
-/* Thread-safe, always on. Returns the current requested bytes of live Rust
- * heap allocations across all decoders in the library. Excludes allocator
- * overhead, device buffers, pipeline states and other GPU objects. See the
- * MEMORY lines and Rav1gConfiguration for device memory. */
+/* Thread-safe, always on. Returns the current requested bytes of the live Rust
+ * heap allocations of the library (rav1g.dll, or the program that links
+ * rav1g.lib): its decoders, its device and shared state, whether or not a
+ * decoder exists. Excludes allocator overhead, memory that is not allocated by
+ * Rust, device buffers, pipeline states and other GPU objects. See the MEMORY
+ * lines and Rav1gConfiguration for device memory. */
 uint64_t av1_heap_bytes(void);
 
 /* One "MEMORY dxgi <label>: ..." line to the log callback: budget and usage

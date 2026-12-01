@@ -9,10 +9,15 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+// Its own cache line: every allocation of every thread updates it, and nothing else should share the
+// line (a neighbouring static written by another thread would bounce with it).
+#[repr(align(64))]
 struct CountingAllocator(AtomicU64);
 
 // One allocator per linked Rust image. In rav1g.dll this covers the library and its Rust dependencies.
-#[global_allocator]
+// Only with the C interface (`capi`: rav1g.dll, rav1g.lib, rav1g-dec): a Rust program that uses the crate
+// as a library keeps its own allocator (two global allocators do not link), and the count is then 0.
+#[cfg_attr(feature = "capi", global_allocator)]
 static HEAP: CountingAllocator = CountingAllocator(AtomicU64::new(0));
 
 // SAFETY: System handles every allocation operation with its original arguments. The counter only
