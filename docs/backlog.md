@@ -58,6 +58,12 @@ second; the heaviest one-tile 4K streams first (the 40 Mbps bar, the 60 Mbps cli
 
 ## Smaller items
 
+- **The CPU heap in use, for the application** (Bale's debug `mem` splits memory by owner and shows rav1g
+  as "n/a", 2026-12-01). A counting global allocator in the library (one relaxed atomic add per
+  allocation and free) and a thread-safe `uint64_t av1_heap_bytes(void)` in `av1_perf.h` (internal: no
+  interface change; Bale and its fork already copy that header): the allocator's current bytes, CPU heap
+  only (device buffers and pipeline states are reported elsewhere). Next release.
+
 - **A missing `PIPELINE states` line.** In one of four console launches of the test player with
   `-prepare 10,pq` (2026-11-28) the line of the device's batch did not appear, although the batch was
   complete (the `MEMORY ... after the pipeline states` line followed). The line is written by the thread
