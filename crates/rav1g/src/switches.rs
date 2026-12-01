@@ -20,6 +20,8 @@ use std::sync::{Arc, RwLock};
 
 use crate::sys;
 
+pub use crate::heap::av1_heap_bytes as heap_bytes;
+
 /// A record of the timing run: one per command list of a decoder (`av1_perf_frame`).
 pub type PerfFrame = sys::av1_perf_frame;
 /// The buffers behind a GPU stage of a frame (`av1_stage_dump`).

@@ -74,6 +74,7 @@ mod decoder;
 mod device;
 mod error;
 mod gpu;
+mod heap;
 mod host;
 mod output;
 pub mod switches;

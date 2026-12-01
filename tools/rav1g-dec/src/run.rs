@@ -589,6 +589,7 @@ fn memory_line(when: &str) {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows::Win32::System::Threading::GetCurrentProcess;
 
+    let rust_heap_bytes = switches::heap_bytes();
     let mut pmc =
         PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
     let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
@@ -603,12 +604,13 @@ fn memory_line(when: &str) {
             && GlobalMemoryStatusEx(&mut status).is_ok()
     };
     if !ok {
+        say!("PROCESS {}: Rust heap {} bytes", when, rust_heap_bytes);
         return;
     }
     let mib = 1024.0 * 1024.0;
     say!(
         "PROCESS {}: private {:.0} MiB (peak page file use {:.0} MiB), working set {:.0} MiB; machine: {:.0} MiB of \
-         {:.0} MiB physical memory free, {:.0} MiB of {:.0} MiB commit limit free",
+         {:.0} MiB physical memory free, {:.0} MiB of {:.0} MiB commit limit free; Rust heap {} bytes",
         when,
         pmc.PrivateUsage as f64 / mib,
         pmc.PeakPagefileUsage as f64 / mib,
@@ -616,7 +618,8 @@ fn memory_line(when: &str) {
         status.ullAvailPhys as f64 / mib,
         status.ullTotalPhys as f64 / mib,
         status.ullAvailPageFile as f64 / mib,
-        status.ullTotalPageFile as f64 / mib
+        status.ullTotalPageFile as f64 / mib,
+        rust_heap_bytes
     );
 }
 

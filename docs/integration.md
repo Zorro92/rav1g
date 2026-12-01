@@ -570,6 +570,20 @@ takes `source_peak_nits` for every PQ frame whatever its metadata, `av1_set_disp
 the bilinear chroma of version 2 (test flags `-displayfixedpeak`, `-displaybilinearchroma`; Bale's
 `tonemap-debug fixedpeak`, `bilinearchroma`). Off by default.
 
+## Measuring the decoder's CPU heap
+
+The internal [`av1_perf.h`](../libav1/dx/av1_perf.h), also used for the timing record, declares
+`uint64_t av1_heap_bytes(void)`. It returns the current requested bytes of live Rust heap allocations
+from `rav1g.dll` or the C-linked `rav1g.lib`, including the parser and shared state across all decoder
+instances. It is always on and can be read from any thread while decoding. The count excludes
+allocator overhead, native allocations outside the Rust allocator, device buffers, pipeline states
+and other GPU objects. See the `MEMORY` lines and `Rav1gConfiguration` for device memory. When linked
+into a Rust executable such as `rav1g-dec`, the global allocator also counts the executable's Rust
+heap. `rav1g-dec` prints that count in its `PROCESS` lines.
+
+To limit overhead on the console's shared CPU cores, each successful allocation or reallocation
+and each free updates one relaxed atomic counter. A read is a relaxed atomic load.
+
 ## Interface version 3: the retired switches, the source peak and the input chroma
 
 Released in `v0.8.0-alpha.1` (fingerprint `f4f314d6ea9678c2`). It takes out the retired switches and adds
