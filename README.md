@@ -1,0 +1,1 @@
+Written by the workflow of main (.github/workflows/build.yml, job language-bar): what rav1g.dll is built from, by language, for commit df79dd50846f1fd66d756aaf7c5ab15f3a77a3d1. One commit, replaced by every push to main.
