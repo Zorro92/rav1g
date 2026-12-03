@@ -39,7 +39,7 @@ sync|sh testing/sync_check/run.sh --mutate|testing/sync_check/* testing/common/*
 inter|sh testing/inter_check/run.sh --mutate|testing/inter_check/* testing/warp_check/* ${SHADERS}inter_* ${SHADERS}gen_pred_blocks* $SHADER_COMMON $LIBAOM
 warp|sh testing/warp_check/run.sh --mutate|testing/warp_check/* ${SHADERS}inter_* $SHADER_COMMON $LIBAOM
 cdef|sh testing/cdef_check/run.sh --mutate|testing/cdef_check/* ${SHADERS}cdef_* $SHADER_COMMON
-xwin|precheck_xwin|$RUST libav1/dx/* testing/common/* testing/player_common/* testing/sm6test/* testing/stage_dump/* testing/shader_cache/*
+xwin|precheck_xwin|testing/precheck.sh $RUST libav1/dx/* testing/common/* testing/player_common/* testing/sm6test/* testing/stage_dump/* testing/shader_cache/*
 tables|sh testing/tables_check/run.sh --mutate|testing/tables_check/* crates/rav1g/src/host/* crates/rav1g-sys/* tools/rav1g-tables/* third_party/rav1d/* Cargo.toml Cargo.lock .cargo/* $LIBAOM
 superres|sh testing/superres_check/run.sh --mutate|testing/superres_check/* ${SHADERS}upscaling* $SHADER_COMMON $LIBAOM
 loopfilter|sh testing/loopfilter_check/run.sh --mutate|testing/loopfilter_check/* ${SHADERS}loopfilter_* ${SHADERS}gen_lf_blocks* $SHADER_COMMON
@@ -187,9 +187,12 @@ precheck_xwin() {
   # Clippy: a warning in a first-party file this change touches fails (-D warnings, for the change); the
   # warnings of the files it does not touch are listed, and those of third_party/rav1d (its upstream's
   # lint set) are left out.
+  # The image mounts the host's ~/.cargo, whose config.toml may name a compiler wrapper (sccache) or a linker
+  # (mold) the image does not have: both are switched off for the container (empty values override the config).
   podman run --rm --security-opt label=disable -v "$repo:/src:ro" -v "$repo/target/precheck-xwin:/target" \
     -v "$HOME/.cargo:/root/.cargo" -v "$HOME/.rustup:/root/.rustup:ro" -v "$HOME/.cache/cargo-xwin:/root/.cache/cargo-xwin" \
     -v "$shader_dir:/shaders:ro" -e RAV1G_SHADER_DIR=/shaders -e CARGO_TARGET_DIR=/target \
+    -e RUSTC_WRAPPER= -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS= \
     -e PATH=/root/.cargo/bin:/usr/local/bin:/usr/bin -e CARGO_TERM_COLOR=never -w /src localhost/rav1g-xwin \
     sh -c 'set -e
       echo "== cargo xwin build --release --locked --target x86_64-pc-windows-msvc"
